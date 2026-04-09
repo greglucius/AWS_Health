@@ -1,0 +1,368 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>AWS Organizational Health Dashboard</title>
+  <style>
+    :root {
+      --bg: #0f1117;
+      --surface: #1a1d27;
+      --border: #2a2d3a;
+      --text: #e1e4eb;
+      --muted: #8b8fa3;
+      --accent: #5b8def;
+      --green: #34d399;
+      --yellow: #fbbf24;
+      --orange: #fb923c;
+      --red: #f87171;
+    }
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      background: var(--bg); color: var(--text); line-height: 1.5;
+    }
+
+    /* Header */
+    .header {
+      background: var(--surface); border-bottom: 1px solid var(--border);
+      padding: 1rem 2rem; display: flex; align-items: center; justify-content: space-between;
+    }
+    .header h1 { font-size: 1.25rem; font-weight: 600; }
+    .header-right { display: flex; align-items: center; gap: 1rem; }
+    .refresh-btn {
+      background: var(--accent); color: #fff; border: none; padding: 0.5rem 1rem;
+      border-radius: 6px; cursor: pointer; font-size: 0.85rem; font-weight: 500;
+    }
+    .refresh-btn:hover { opacity: 0.9; }
+    .last-updated { font-size: 0.8rem; color: var(--muted); }
+
+    /* Layout */
+    .container { max-width: 1400px; margin: 0 auto; padding: 1.5rem 2rem; }
+
+    /* Status Banner */
+    .status-banner {
+      padding: 1rem 1.5rem; border-radius: 8px; margin-bottom: 1.5rem;
+      font-weight: 600; font-size: 1rem; display: flex; align-items: center; gap: 0.75rem;
+    }
+    .status-banner.healthy { background: rgba(52,211,153,0.12); color: var(--green); border: 1px solid rgba(52,211,153,0.25); }
+    .status-banner.warning { background: rgba(251,191,36,0.12); color: var(--yellow); border: 1px solid rgba(251,191,36,0.25); }
+    .status-banner.critical { background: rgba(248,113,113,0.12); color: var(--red); border: 1px solid rgba(248,113,113,0.25); }
+    .status-dot { width: 10px; height: 10px; border-radius: 50%; }
+    .healthy .status-dot { background: var(--green); }
+    .warning .status-dot { background: var(--yellow); }
+    .critical .status-dot { background: var(--red); }
+
+    /* Summary Cards */
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 1rem; margin-bottom: 1.5rem; }
+    .card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+      padding: 1.25rem; text-align: center;
+    }
+    .card-value { font-size: 2rem; font-weight: 700; margin: 0.25rem 0; }
+    .card-label { font-size: 0.8rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+    .card-value.open { color: var(--red); }
+    .card-value.upcoming { color: var(--yellow); }
+    .card-value.closed { color: var(--green); }
+    .card-value.accounts { color: var(--orange); }
+
+    /* Two-column layout */
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 1.5rem; margin-bottom: 1.5rem; }
+    @media (max-width: 900px) { .grid-2 { grid-template-columns: 1fr; } }
+
+    /* Panels */
+    .panel {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+      padding: 1.25rem;
+    }
+    .panel h2 { font-size: 0.95rem; font-weight: 600; margin-bottom: 1rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+
+    /* Bar chart */
+    .bar-row { display: flex; align-items: center; gap: 0.75rem; margin-bottom: 0.6rem; }
+    .bar-label { width: 120px; font-size: 0.85rem; text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .bar-track { flex: 1; height: 22px; background: var(--bg); border-radius: 4px; overflow: hidden; }
+    .bar-fill { height: 100%; border-radius: 4px; transition: width 0.4s ease; display: flex; align-items: center; padding-left: 8px; font-size: 0.75rem; font-weight: 600; min-width: 24px; }
+    .bar-fill.svc { background: var(--accent); }
+    .bar-fill.rgn { background: var(--orange); }
+
+    /* Events Table */
+    .events-panel { margin-bottom: 1.5rem; }
+    .filters { display: flex; gap: 0.75rem; margin-bottom: 1rem; flex-wrap: wrap; }
+    .filter-btn {
+      background: var(--bg); border: 1px solid var(--border); color: var(--text);
+      padding: 0.4rem 0.9rem; border-radius: 6px; cursor: pointer; font-size: 0.8rem;
+    }
+    .filter-btn.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
+    th { text-align: left; padding: 0.6rem 0.75rem; border-bottom: 2px solid var(--border); color: var(--muted); font-weight: 600; font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.05em; }
+    td { padding: 0.6rem 0.75rem; border-bottom: 1px solid var(--border); vertical-align: top; }
+    tr:hover td { background: rgba(91,141,239,0.04); }
+    .badge {
+      display: inline-block; padding: 0.15rem 0.5rem; border-radius: 4px;
+      font-size: 0.75rem; font-weight: 600; text-transform: uppercase;
+    }
+    .badge-open { background: rgba(248,113,113,0.15); color: var(--red); }
+    .badge-upcoming { background: rgba(251,191,36,0.15); color: var(--yellow); }
+    .badge-closed { background: rgba(52,211,153,0.15); color: var(--green); }
+    .badge-issue { background: rgba(248,113,113,0.15); color: var(--red); }
+    .badge-scheduledChange { background: rgba(251,191,36,0.15); color: var(--yellow); }
+    .badge-accountNotification { background: rgba(91,141,239,0.15); color: var(--accent); }
+    .description-cell { max-width: 400px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .empty-state { text-align: center; padding: 3rem 1rem; color: var(--muted); }
+
+    /* Config prompt */
+    .config-overlay {
+      position: fixed; inset: 0; background: rgba(0,0,0,0.7);
+      display: flex; align-items: center; justify-content: center; z-index: 100;
+    }
+    .config-box {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+      padding: 2rem; max-width: 500px; width: 90%;
+    }
+    .config-box h2 { margin-bottom: 1rem; }
+    .config-box input {
+      width: 100%; padding: 0.6rem 0.8rem; background: var(--bg); border: 1px solid var(--border);
+      color: var(--text); border-radius: 6px; font-size: 0.9rem; margin-bottom: 1rem;
+    }
+    .config-box .hint { font-size: 0.8rem; color: var(--muted); margin-bottom: 1rem; }
+
+    /* Spinner */
+    .spinner { display: inline-block; width: 18px; height: 18px; border: 2px solid var(--border); border-top-color: var(--accent); border-radius: 50%; animation: spin 0.6s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+  </style>
+</head>
+<body>
+
+<div class="header">
+  <h1>AWS Organizational Health Dashboard</h1>
+  <div class="header-right">
+    <span class="last-updated" id="lastUpdated"></span>
+    <button class="refresh-btn" onclick="loadDashboard()">Refresh</button>
+  </div>
+</div>
+
+<!-- Config overlay (shown once) -->
+<div class="config-overlay" id="configOverlay" style="display:none">
+  <div class="config-box">
+    <h2>Configure API Endpoint</h2>
+    <p class="hint">Enter the API Gateway endpoint URL from the CloudFormation stack outputs (ApiEndpoint).</p>
+    <input type="url" id="apiUrlInput" placeholder="https://xxxxxxxxxx.execute-api.us-east-1.amazonaws.com/prod">
+    <button class="refresh-btn" onclick="saveConfig()" style="width:100%">Connect</button>
+  </div>
+</div>
+
+<div class="container">
+  <!-- Status Banner -->
+  <div class="status-banner healthy" id="statusBanner">
+    <div class="status-dot"></div>
+    <span id="statusText">Loading...</span>
+  </div>
+
+  <!-- Summary Cards -->
+  <div class="cards">
+    <div class="card">
+      <div class="card-label">Open Issues</div>
+      <div class="card-value open" id="openCount">—</div>
+    </div>
+    <div class="card">
+      <div class="card-label">Upcoming</div>
+      <div class="card-value upcoming" id="upcomingCount">—</div>
+    </div>
+    <div class="card">
+      <div class="card-label">Closed (24h)</div>
+      <div class="card-value closed" id="closedCount">—</div>
+    </div>
+    <div class="card">
+      <div class="card-label">Affected Accounts</div>
+      <div class="card-value accounts" id="accountsCount">—</div>
+    </div>
+  </div>
+
+  <!-- Breakdown Charts -->
+  <div class="grid-2">
+    <div class="panel">
+      <h2>By Service</h2>
+      <div id="serviceChart"><div class="empty-state">No active events</div></div>
+    </div>
+    <div class="panel">
+      <h2>By Region</h2>
+      <div id="regionChart"><div class="empty-state">No active events</div></div>
+    </div>
+  </div>
+
+  <!-- Events Table -->
+  <div class="panel events-panel">
+    <h2>Health Events</h2>
+    <div class="filters">
+      <button class="filter-btn active" data-status="all" onclick="filterEvents('all', this)">All</button>
+      <button class="filter-btn" data-status="open" onclick="filterEvents('open', this)">Open</button>
+      <button class="filter-btn" data-status="upcoming" onclick="filterEvents('upcoming', this)">Upcoming</button>
+      <button class="filter-btn" data-status="closed" onclick="filterEvents('closed', this)">Closed</button>
+    </div>
+    <div style="overflow-x:auto">
+      <table>
+        <thead>
+          <tr>
+            <th>Status</th>
+            <th>Category</th>
+            <th>Service</th>
+            <th>Region</th>
+            <th>Description</th>
+            <th>Accounts</th>
+            <th>Started</th>
+          </tr>
+        </thead>
+        <tbody id="eventsBody">
+          <tr><td colspan="7" class="empty-state"><div class="spinner"></div> Loading events...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<script>
+const STORAGE_KEY = 'aws_health_api_url';
+let allEvents = [];
+let currentFilter = 'all';
+
+function getApiUrl() {
+  return localStorage.getItem(STORAGE_KEY) || '';
+}
+
+function saveConfig() {
+  const url = document.getElementById('apiUrlInput').value.trim().replace(/\/+$/, '');
+  if (!url) return;
+  localStorage.setItem(STORAGE_KEY, url);
+  document.getElementById('configOverlay').style.display = 'none';
+  loadDashboard();
+}
+
+async function loadDashboard() {
+  const apiUrl = getApiUrl();
+  if (!apiUrl) {
+    document.getElementById('configOverlay').style.display = 'flex';
+    return;
+  }
+
+  try {
+    const [summaryResp, eventsResp] = await Promise.all([
+      fetch(`${apiUrl}/api/summary`),
+      fetch(`${apiUrl}/api/events?limit=200`),
+    ]);
+
+    if (!summaryResp.ok || !eventsResp.ok) throw new Error('API request failed');
+
+    const summary = await summaryResp.json();
+    const eventsData = await eventsResp.json();
+
+    renderSummary(summary);
+    allEvents = eventsData.events || [];
+    renderEvents();
+    renderCharts(summary);
+
+    document.getElementById('lastUpdated').textContent =
+      `Updated ${new Date().toLocaleTimeString()}`;
+
+  } catch (err) {
+    console.error('Failed to load dashboard:', err);
+    document.getElementById('statusBanner').className = 'status-banner critical';
+    document.getElementById('statusText').textContent =
+      'Failed to reach API — check the endpoint URL and try again';
+  }
+}
+
+function renderSummary(s) {
+  document.getElementById('openCount').textContent = s.openEvents ?? 0;
+  document.getElementById('upcomingCount').textContent = s.upcomingEvents ?? 0;
+  document.getElementById('closedCount').textContent = s.recentlyClosedEvents ?? 0;
+  document.getElementById('accountsCount').textContent = s.affectedAccountCount ?? 0;
+
+  const banner = document.getElementById('statusBanner');
+  const total = (s.openEvents ?? 0);
+  const issues = (s.byCategory || {})['issue'] || 0;
+  if (issues > 0) {
+    banner.className = 'status-banner critical';
+    document.getElementById('statusText').textContent =
+      `${issues} active issue${issues > 1 ? 's' : ''} affecting your organization`;
+  } else if (total > 0) {
+    banner.className = 'status-banner warning';
+    document.getElementById('statusText').textContent =
+      `${total} active event${total > 1 ? 's' : ''} — no critical issues`;
+  } else {
+    banner.className = 'status-banner healthy';
+    document.getElementById('statusText').textContent =
+      'All services operating normally across the organization';
+  }
+}
+
+function renderCharts(summary) {
+  renderBarChart('serviceChart', summary.byService || {}, 'svc');
+  renderBarChart('regionChart', summary.byRegion || {}, 'rgn');
+}
+
+function renderBarChart(containerId, data, cls) {
+  const el = document.getElementById(containerId);
+  const entries = Object.entries(data).sort((a, b) => b[1] - a[1]);
+  if (entries.length === 0) {
+    el.innerHTML = '<div class="empty-state">No active events</div>';
+    return;
+  }
+  const max = Math.max(...entries.map(e => e[1]));
+  el.innerHTML = entries.map(([label, count]) => {
+    const pct = Math.max((count / max) * 100, 8);
+    return `<div class="bar-row">
+      <span class="bar-label" title="${label}">${label}</span>
+      <div class="bar-track">
+        <div class="bar-fill ${cls}" style="width:${pct}%">${count}</div>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+function filterEvents(status, btn) {
+  currentFilter = status;
+  document.querySelectorAll('.filter-btn').forEach(b => b.classList.remove('active'));
+  if (btn) btn.classList.add('active');
+  renderEvents();
+}
+
+function renderEvents() {
+  const tbody = document.getElementById('eventsBody');
+  let events = allEvents;
+  if (currentFilter !== 'all') {
+    events = events.filter(e => e.statusCode === currentFilter);
+  }
+
+  if (events.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="7" class="empty-state">No events found</td></tr>';
+    return;
+  }
+
+  tbody.innerHTML = events.map(e => {
+    const status = e.statusCode || 'unknown';
+    const category = e.eventTypeCategory || 'unknown';
+    const started = e.startTime ? new Date(e.startTime).toLocaleDateString('en-US', {
+      month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
+    }) : '—';
+    const desc = e.description || e.eventTypeCode || '—';
+    return `<tr>
+      <td><span class="badge badge-${status}">${status}</span></td>
+      <td><span class="badge badge-${category}">${category}</span></td>
+      <td>${e.service || '—'}</td>
+      <td>${e.region || 'global'}</td>
+      <td class="description-cell" title="${desc.replace(/"/g, '&quot;')}">${desc.substring(0, 120)}</td>
+      <td>${e.affectedAccountCount ?? '—'}</td>
+      <td>${started}</td>
+    </tr>`;
+  }).join('');
+}
+
+// Initialise
+document.addEventListener('DOMContentLoaded', () => {
+  loadDashboard();
+  // Auto-refresh every 5 minutes
+  setInterval(loadDashboard, 5 * 60 * 1000);
+});
+</script>
+</body>
+</html>

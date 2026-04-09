@@ -1,0 +1,434 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  AWS Organizational Health Dashboard — Monitors and visualizes AWS Health events
+  across all accounts in an AWS Organization. Requires AWS Organizations with Health
+  organizational view enabled and a Business/Enterprise Support plan.
+
+Parameters:
+  NotificationEmail:
+    Type: String
+    Description: Email address to receive critical health event notifications
+    AllowedPattern: '^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$'
+    ConstraintDescription: Must be a valid email address
+
+  EventRetentionDays:
+    Type: Number
+    Default: 90
+    Description: Number of days to retain health events in DynamoDB
+    MinValue: 7
+    MaxValue: 365
+
+  CollectionSchedule:
+    Type: String
+    Default: 'rate(1 hour)'
+    Description: How often to poll the Health API for events (CloudWatch schedule expression)
+
+  EnableDashboardUI:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Deploy the S3/CloudFront-hosted dashboard web UI
+
+Conditions:
+  DeployDashboardUI: !Equals [!Ref EnableDashboardUI, 'true']
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 300
+    MemorySize: 256
+    Architectures:
+      - arm64
+    Environment:
+      Variables:
+        EVENTS_TABLE: !Ref HealthEventsTable
+        ALERTS_TOPIC: !Ref HealthAlertsTopic
+        POWERTOOLS_SERVICE_NAME: aws-health-dashboard
+    Tags:
+      Application: !Ref AWS::StackName
+
+Resources:
+  # ==========================================================================
+  # DynamoDB — Stores health events
+  # ==========================================================================
+  HealthEventsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub '${AWS::StackName}-health-events'
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+      AttributeDefinitions:
+        - AttributeName: eventArn
+          AttributeType: S
+        - AttributeName: statusCode
+          AttributeType: S
+        - AttributeName: startTime
+          AttributeType: S
+        - AttributeName: service
+          AttributeType: S
+      KeySchema:
+        - AttributeName: eventArn
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: status-time-index
+          KeySchema:
+            - AttributeName: statusCode
+              KeyType: HASH
+            - AttributeName: startTime
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+        - IndexName: service-time-index
+          KeySchema:
+            - AttributeName: service
+              KeyType: HASH
+            - AttributeName: startTime
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      Tags:
+        - Key: Application
+          Value: !Ref AWS::StackName
+
+  # ==========================================================================
+  # SNS — Health event notifications
+  # ==========================================================================
+  HealthAlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${AWS::StackName}-alerts'
+      KmsMasterKeyId: alias/aws/sns
+      Tags:
+        - Key: Application
+          Value: !Ref AWS::StackName
+
+  EmailSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      Protocol: email
+      TopicArn: !Ref HealthAlertsTopic
+      Endpoint: !Ref NotificationEmail
+
+  # ==========================================================================
+  # Lambda: Event Processor — Handles real-time EventBridge health events
+  # ==========================================================================
+  EventProcessorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-event-processor'
+      CodeUri: src/event_processor/
+      Handler: index.handler
+      Description: Processes incoming AWS Health events from EventBridge
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref HealthEventsTable
+        - SNSPublishMessagePolicy:
+            TopicArn: !Ref HealthAlertsTopic
+        - Statement:
+            - Effect: Allow
+              Action:
+                - health:DescribeEventDetailsForOrganization
+                - health:DescribeAffectedAccountsForOrganization
+                - health:DescribeAffectedEntitiesForOrganization
+              Resource: '*'
+      Events:
+        HealthEvent:
+          Type: EventBridgeRule
+          Properties:
+            Pattern:
+              source:
+                - aws.health
+              detail-type:
+                - AWS Health Event
+
+  EventProcessorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${EventProcessorFunction}'
+      RetentionInDays: 30
+
+  # ==========================================================================
+  # Lambda: Event Collector — Scheduled full collection of org health events
+  # ==========================================================================
+  EventCollectorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-event-collector'
+      CodeUri: src/event_collector/
+      Handler: index.handler
+      Timeout: 900
+      MemorySize: 512
+      Description: Periodically collects AWS Health events for the organization
+      Environment:
+        Variables:
+          RETENTION_DAYS: !Ref EventRetentionDays
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref HealthEventsTable
+        - Statement:
+            - Effect: Allow
+              Action:
+                - health:DescribeEventsForOrganization
+                - health:DescribeEventDetailsForOrganization
+                - health:DescribeAffectedAccountsForOrganization
+                - health:DescribeAffectedEntitiesForOrganization
+                - organizations:ListAccounts
+              Resource: '*'
+      Events:
+        Schedule:
+          Type: Schedule
+          Properties:
+            Schedule: !Ref CollectionSchedule
+            Description: Periodic health event collection
+
+  EventCollectorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${EventCollectorFunction}'
+      RetentionInDays: 30
+
+  # ==========================================================================
+  # Lambda: Dashboard API — Serves data to the dashboard frontend
+  # ==========================================================================
+  DashboardApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-dashboard-api'
+      CodeUri: src/dashboard_api/
+      Handler: index.handler
+      Description: REST API serving health dashboard data
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref HealthEventsTable
+        - Statement:
+            - Effect: Allow
+              Action:
+                - health:DescribeHealthServiceStatusForOrganization
+              Resource: '*'
+      Events:
+        GetSummary:
+          Type: Api
+          Properties:
+            Path: /api/summary
+            Method: get
+            RestApiId: !Ref DashboardApi
+        GetEvents:
+          Type: Api
+          Properties:
+            Path: /api/events
+            Method: get
+            RestApiId: !Ref DashboardApi
+        GetEventDetail:
+          Type: Api
+          Properties:
+            Path: /api/events/{eventArn+}
+            Method: get
+            RestApiId: !Ref DashboardApi
+
+  DashboardApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${DashboardApiFunction}'
+      RetentionInDays: 30
+
+  # ==========================================================================
+  # API Gateway
+  # ==========================================================================
+  DashboardApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name: !Sub '${AWS::StackName}-api'
+      StageName: prod
+      Cors:
+        AllowMethods: "'GET,OPTIONS'"
+        AllowHeaders: "'Content-Type,Authorization'"
+        AllowOrigin: "'*'"
+      Tags:
+        Application: !Ref AWS::StackName
+
+  # ==========================================================================
+  # S3 + CloudFront — Dashboard web UI hosting
+  # ==========================================================================
+  DashboardBucket:
+    Type: AWS::S3::Bucket
+    Condition: DeployDashboardUI
+    Properties:
+      BucketName: !Sub '${AWS::StackName}-ui-${AWS::AccountId}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      Tags:
+        - Key: Application
+          Value: !Ref AWS::StackName
+
+  DashboardOAC:
+    Type: AWS::CloudFront::OriginAccessControl
+    Condition: DeployDashboardUI
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub '${AWS::StackName}-oac'
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  DashboardDistribution:
+    Type: AWS::CloudFront::Distribution
+    Condition: DeployDashboardUI
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        DefaultRootObject: index.html
+        HttpVersion: http2and3
+        Origins:
+          - Id: S3Origin
+            DomainName: !GetAtt DashboardBucket.RegionalDomainName
+            OriginAccessControlId: !Ref DashboardOAC
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+        DefaultCacheBehavior:
+          AllowedMethods: [GET, HEAD, OPTIONS]
+          CachedMethods: [GET, HEAD]
+          TargetOriginId: S3Origin
+          ViewerProtocolPolicy: redirect-to-https
+          Compress: true
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6  # CachingOptimized
+        ViewerCertificate:
+          CloudFrontDefaultCertificate: true
+      Tags:
+        - Key: Application
+          Value: !Ref AWS::StackName
+
+  DashboardBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: DeployDashboardUI
+    Properties:
+      Bucket: !Ref DashboardBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudFrontServicePrincipal
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub '${DashboardBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub 'arn:aws:cloudfront::${AWS::AccountId}:distribution/${DashboardDistribution}'
+
+  # ==========================================================================
+  # CloudWatch Dashboard — Operational monitoring
+  # ==========================================================================
+  OperationalDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${AWS::StackName}-operations'
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {
+              "type": "metric",
+              "x": 0, "y": 0, "width": 8, "height": 6,
+              "properties": {
+                "title": "Event Processor",
+                "metrics": [
+                  ["AWS/Lambda", "Invocations", "FunctionName", "${EventProcessorFunction}", {"stat": "Sum"}],
+                  [".", "Errors", ".", ".", {"stat": "Sum", "color": "#d62728"}]
+                ],
+                "view": "timeSeries", "region": "${AWS::Region}", "period": 3600
+              }
+            },
+            {
+              "type": "metric",
+              "x": 8, "y": 0, "width": 8, "height": 6,
+              "properties": {
+                "title": "Event Collector",
+                "metrics": [
+                  ["AWS/Lambda", "Invocations", "FunctionName", "${EventCollectorFunction}", {"stat": "Sum"}],
+                  [".", "Errors", ".", ".", {"stat": "Sum", "color": "#d62728"}],
+                  [".", "Duration", ".", ".", {"stat": "Average", "yAxis": "right"}]
+                ],
+                "view": "timeSeries", "region": "${AWS::Region}", "period": 3600
+              }
+            },
+            {
+              "type": "metric",
+              "x": 16, "y": 0, "width": 8, "height": 6,
+              "properties": {
+                "title": "Dashboard API",
+                "metrics": [
+                  ["AWS/Lambda", "Invocations", "FunctionName", "${DashboardApiFunction}", {"stat": "Sum"}],
+                  [".", "Duration", ".", ".", {"stat": "Average", "yAxis": "right"}],
+                  [".", "Duration", ".", ".", {"stat": "p99", "yAxis": "right", "color": "#ff7f0e"}]
+                ],
+                "view": "timeSeries", "region": "${AWS::Region}", "period": 300
+              }
+            },
+            {
+              "type": "metric",
+              "x": 0, "y": 6, "width": 12, "height": 6,
+              "properties": {
+                "title": "DynamoDB Capacity",
+                "metrics": [
+                  ["AWS/DynamoDB", "ConsumedReadCapacityUnits", "TableName", "${HealthEventsTable}", {"stat": "Sum"}],
+                  [".", "ConsumedWriteCapacityUnits", ".", ".", {"stat": "Sum"}]
+                ],
+                "view": "timeSeries", "region": "${AWS::Region}", "period": 300
+              }
+            },
+            {
+              "type": "metric",
+              "x": 12, "y": 6, "width": 12, "height": 6,
+              "properties": {
+                "title": "API Gateway",
+                "metrics": [
+                  ["AWS/ApiGateway", "Count", "ApiName", "${AWS::StackName}-api", {"stat": "Sum"}],
+                  [".", "4XXError", ".", ".", {"stat": "Sum", "color": "#ff7f0e"}],
+                  [".", "5XXError", ".", ".", {"stat": "Sum", "color": "#d62728"}],
+                  [".", "Latency", ".", ".", {"stat": "Average", "yAxis": "right"}]
+                ],
+                "view": "timeSeries", "region": "${AWS::Region}", "period": 300
+              }
+            }
+          ]
+        }
+
+Outputs:
+  ApiEndpoint:
+    Description: Dashboard API base URL
+    Value: !Sub 'https://${DashboardApi}.execute-api.${AWS::Region}.amazonaws.com/prod'
+
+  DashboardUrl:
+    Condition: DeployDashboardUI
+    Description: Dashboard web UI URL (CloudFront)
+    Value: !Sub 'https://${DashboardDistribution.DomainName}'
+
+  DashboardBucketName:
+    Condition: DeployDashboardUI
+    Description: S3 bucket for the dashboard UI assets
+    Value: !Ref DashboardBucket
+
+  EventsTableName:
+    Description: DynamoDB table storing health events
+    Value: !Ref HealthEventsTable
+
+  AlertsTopicArn:
+    Description: SNS topic ARN for health alert notifications
+    Value: !Ref HealthAlertsTopic
+
+  CloudWatchDashboard:
+    Description: CloudWatch operational dashboard URL
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards/name=${AWS::StackName}-operations'
